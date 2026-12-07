@@ -15,10 +15,9 @@ import gc
 import time 
 
 # Get the list of donors 
-ROOT_DATA_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD_analysis/SEA_AD_dataset'
-SAVE_ROOT_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD_analysis/analysis_result'
-H5AD_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD_analysis/SEA_AD_dataset/combined_anndata_object/SEAAD_MTG_MERFISH.2024-12-11.h5ad'
-layer_annot_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD_analysis/analysis_result/cellular_comunity_cluster/GMM_based_layerAnnot.csv'
+ROOT_DATA_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD__SoniaHuntingtonAnalysis/Sonia_Huntington_MERFISH_dataset'
+SAVE_ROOT_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD__SoniaHuntingtonAnalysis/analysis_result/SoniaMERFISH_outs'
+H5AD_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD__SoniaHuntingtonAnalysis/analysis_result/SoniaMERFISH_outs/SM_matched_adata.h5ad'
 
 def process_sections(task):
     """
@@ -142,29 +141,24 @@ def prepare_tasks():
     Prepare input require to process each tissue section form each sample. 
     """
     # Load the adata object 
-    adata = anndata.read_h5ad(H5AD_PATH)
-    # add the laminar annotation 
-    GMM_layer_annot = pd.read_csv(layer_annot_PATH, index_col=0)
-    GMM_layer_annot.index = GMM_layer_annot.index.astype(str)
-    adata.obs = adata.obs.join(GMM_layer_annot['layer_gmm'])
-    adata =  adata[~adata.obs.duplicated(['Specimen Barcode', 'Cell ID'])].copy() # remove the duplicated cells. 
-    
+    adata = anndata.read_h5ad(H5AD_PATH) # This contains the annotation of layers + sm-parquet file
+    adata.X = adata.obsm['X_raw'].copy()
     # Normalize the expression matrix -- log1p normalization 
     total_count = adata.X.sum(axis=-1)
     sc.pp.normalize_total(adata, target_sum = np.median(total_count))
     sc.pp.log1p(adata)
     # cell type 
-    celltype_list = list(set(adata.obs['Supertype']))
+    celltype_list = list(set(adata.obs['Cluster_names']))
     all_genes = np.asarray(adata.var_names)
     
-    # Get the combination of speciemen and donor-id 
-    specimen_to_donor = adata.obs[['Donor ID','Specimen Barcode']].set_index('Specimen Barcode').to_dict()['Donor ID']
+    # Get the specimen ID 
+    unq_sample = set(adata.obs['patient'])
     # for each specimen of each donor prepare the cellID - sampled from each layer 
     tasks = []
-    for specimen_, donor_ in tqdm(specimen_to_donor.items(), desc = 'Preparing tasks'):
-        keep_cells = (adata.obs['Donor ID'] == donor_) & (adata.obs['Specimen Barcode'] == specimen_)
+    for sample_ in tqdm(unq_sample, desc = 'Preparing tasks'):
+        keep_cells = adata.obs['patient'] == sample_
         sub_obs = adata[keep_cells].obs
-        layers = set(sub_obs['layer_gmm']).difference(['unassigned']) # layer annotations obtained from GMM prediction
+        layers = set(sub_obs['spatial_module_final']) # layer annotations obtained from Cellular communities
         Xs = np.asarray(adata.X[keep_cells.values])
         mean_all = Xs.mean(0)
         ibest_cells = {}
@@ -173,14 +167,14 @@ def prepare_tasks():
             # sample cells from each layer 
             ibest_cells_ = []
             for lyr in layers:
-                iindex = np.flatnonzero((sub_obs['layer_gmm'] ==lyr).values & (sub_obs['Supertype'] ==e1).values)
+                iindex = np.flatnonzero((sub_obs['spatial_module_final'] ==lyr).values & (sub_obs['Cluster_names'] ==e1).values)
                 # sample max of 100 cells from each layer 
                 rng = np.random.default_rng(seed=42)
                 NUM_CELLS = np.minimum(100,len(iindex))
                 iindex = rng.choice(iindex, size = NUM_CELLS, replace = False)
                 if len(iindex) == 0: # if no cells are sampled from a layer
                     continue
-                ibest_cells_.append(sub_obs['Cell ID'].iloc[iindex])
+                ibest_cells_.append(sub_obs.obs_names[iindex].to_numpy())
             if not ibest_cells_:
                 continue
             ibest_cells[e1] = np.hstack(ibest_cells_).tolist()
@@ -196,12 +190,65 @@ def prepare_tasks():
     gc.collect()
     return tasks
 
-if __name__ == '__main__':
+def prepare_tasks_SoniaMERFISH():
     
-    tasks = prepare_tasks()
+    # Load the adata object 
+    adata = anndata.read_h5ad(H5AD_PATH) # This contains the annotation of layers + sm-parquet file
+    adata.X = adata.obsm['X_raw'].copy()
+    # Normalize the expression matrix -- log1p normalization 
+    total_count = adata.X.sum(axis=-1)
+    sc.pp.normalize_total(adata, target_sum = np.median(total_count))
+    sc.pp.log1p(adata)
+    # cell type 
+    celltype_list = list(set(adata.obs['Cluster_names']))
+    all_genes = np.asarray(adata.var_names)
+
+    # For each cell-type prepare genes that are differentially enriched ++ per sample per cell type
+    ibest_genes = {}
+    unq_sample = set(adata.obs['patient'])
+    for sample_ in unq_sample:
+        keep_cells = adata[adata.obs['patient'] == sample_]
+        Xs = np.asarray(adata.X[keep_cells.values])
+        mean_all = Xs.mean(0)
+        for e1 in celltype_list:
+            meanDH =  Xs[(adata.obs.loc[keep_cells,'Cluster_names'] == e1).values].mean(0) - mean_all
+            ibest_genes[(e1,sample_)] = all_genes[meanDH > 0]
+    # +++ sample cells per section per cell type per donor 
+    # +++ 1. onehot array for layers 
+    unq_modules = np.unique(adata.obs['spatial_module_final'])
+    onehot_layers = np.asarray(adata.obs['spatial_module_final'])[:,np.newaxis] == unq_modules[np.newaxis,:]
+    # +++ onehot array for patient/samples 
+    unq_samples = np.unique(adata.obs['patient'])
+    onehot_samples = np.asarray(adata.obs['patient'])[:,np.newaxis] == unq_samples[np.newaxis,:]
+    # +++ onehot array for celltypes 
+    unq_celltype = np.unique(adata.obs['cluster_names'])
+    onehot_celltype = np.asarray(adata.obs['cluster_names'])[:,np.newaxis] == unq_celltype[np.newaxis,:]
+
+    # get all combination of index for layer, sample and celltype
+    index_comp = [(celltype_idx,sample_idx,layer_idx) for celltype_idx in np.arange(len(unq_celltype)) for sample_idx in np.arange(len(unq_samples)) for layer_idx in np.arange(len(unq_modules))]
+
+    # +++ 2. loop through the combination of cell index 
+    rng =np.random.default_rng(7)
+    tasks = {}
+    for index_ in tqdm(index_comp, desc = 'sampling cells'):
+        i,j,k = index_
+        keep = np.column_stack([onehot_celltype[:,i], onehot_samples[:,j], onehot_layers[:,k]]).all(axis = -1)
+        if not keep.any():
+            continue
+        sampled_index = rng.choice(np.where(keep)[0], size = np.minimum(100, keep.sum()), replace = False)
+        tasks[(unq_celltype[i],unq_samples[j],unq_modules[k])] = {'icells': adata.obs_names[sampled_index].to_numpy(),
+                                                                  'igenes': ibest_genes[(unq_celltype[i],unq_samples[j])]
+                                                                  }
+    return tasks 
+
+
+if __name__ == '__main__':
+    import pdb
+    pdb.set_trace()
+    tasks = prepare_tasks_SoniaMERFISH()
     # save the tasks, 
-    pd.to_pickle(tasks,SAVE_ROOT_PATH + os.sep + 'process_tasks.pkl')
-    print('Running tasks...')
-    with mp.Pool(processes=8,maxtasksperchild=1) as pool:
-        pool.map(process_sections, tasks, chunksize=1)
-    print('DONE!')
+    # pd.to_pickle(tasks,SAVE_ROOT_PATH + os.sep + 'process_tasks.pkl')
+    # print('Running tasks...')
+    # with mp.Pool(processes=8,maxtasksperchild=1) as pool:
+    #     pool.map(process_sections, tasks, chunksize=1)
+    # print('DONE!')
