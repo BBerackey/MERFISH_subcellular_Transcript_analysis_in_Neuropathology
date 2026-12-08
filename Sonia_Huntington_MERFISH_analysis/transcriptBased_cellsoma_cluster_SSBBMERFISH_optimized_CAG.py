@@ -79,7 +79,7 @@ def process_sections(task,ibest_genes_dict):
     # for each cell type compute the transcript based somatic clustering 
     
     ds_result = [] # full dataframe, subset of detected transcript 
-    for icellSEL,e1,cortical_layer in tqdm(zip(task['icells'],task['celltype'],task['cortical_layer']), total = len(task['icells'])):
+    for icellSEL,e1,cortical_layer,CAG_ in tqdm(zip(task['icells'],task['celltype'],task['cortical_layer'], task['CAG_mut']), total = len(task['icells'])):
         try:
             # get the detected transcripts within the fov associated with the cell 
             fovs = cell_fovs.get(icellSEL)
@@ -132,8 +132,8 @@ def process_sections(task,ibest_genes_dict):
             # Build data-frames
             Xall_kp_df = ds.iloc[rows[keep][best == lab]]
             Xall_df = ds.iloc[rows[near[dd < 2]]]
-            ds_result.append(Xall_kp_df.assign(cell=icellSEL, supertype=e1,cortical_layer = cortical_layer , patient = task['patient'] ,set='somatic_ds'))
-            ds_result.append(Xall_df.assign(cell=icellSEL, supertype=e1, cortical_layer = cortical_layer , patient = task['patient'],set='all_ds'))
+            ds_result.append(Xall_kp_df.assign(cell=icellSEL, supertype=e1,cortical_layer = cortical_layer ,CAG_mut = CAG_, patient = task['patient'] ,set='somatic_ds'))
+            ds_result.append(Xall_df.assign(cell=icellSEL, supertype=e1, cortical_layer = cortical_layer ,CAG_mut = CAG_, patient = task['patient'],set='all_ds'))
                 
         except Exception as e:
             print(f'FAILED {task["patient"]} {e1}:{icellSEL} -> {e!r}', flush=True)  
@@ -147,7 +147,7 @@ def process_sections(task,ibest_genes_dict):
     out = out_path(task)
     os.makedirs(os.path.dirname(out),exist_ok=True)
     res = pd.concat(ds_result, ignore_index = True)
-    res[['supertype', 'cortical_layer', 'patient', 'set']] = res[['supertype', 'cortical_layer', 'patient', 'set']].astype('category')
+    res[['supertype', 'cortical_layer', 'patient','set']] = res[['supertype', 'cortical_layer', 'patient', 'set']].astype('category')
     res.to_parquet(out, index = False)
     print(f'saved {out}: {res["cell"].nunique()} cells, {len(res)} rows', flush=True)
 
@@ -216,15 +216,46 @@ def prepare_tasks_SoniaMERFISH():
     #                 }
     #             ]
     # +++++++++++++++++++++++++++++++++++ 
-    
+    # +++ compute the estimate of the CAG length based on the calibration values in Sonia et.al 2026 Cell
+    # +++ 1. Estimated Mean CAG
+    # Change the CAG probe brightness to CAG length estimate
+    adata.obs['CAG_length'] = [
+        (cag_level - 0.0464) / 0.0024 if batch == 'Aug' else (cag_level - 0.0462) / 0.003
+        for cag_level, batch in zip(adata.obs['CAG'], adata.obs['batch'])
+    ]
+
+    #NOTE: wildtype allele for each sample/donor was estimated through cDNA isolated from an adjacent tissue section by capillary electrophoresis (outsourced to Laragen/TransnetYX).
+    wt_allele = {
+        "C1": 30, "C3": 19, "C4": 19, "C5": 17,
+        "H1": 22, "H2": 20, "H3": 19, "H4": 20, "H5": 19
+    }
+
+    # estimate the length of mutant CAG. That is  by how much the CAG has been repeated. 
+    for pt in adata.obs['patient'].unique():
+        if pt in wt_allele:
+            mask = adata.obs['patient'] == pt
+            adata.obs.loc[mask, "CAG_mut"] = (
+                adata.obs.loc[mask, "CAG_length"] * 2 - wt_allele[pt]
+            )
+    # estimate of the value of expansion. 
+    adata.obs['Expansion'] = adata.obs['CAG_mut'] >= 150
+    adata.obs['Expansion'] = adata.obs['Expansion'].apply(lambda x: True if x else False)
+    # keep only cells with CAG value 
+    keep = (adata.obs['cluster_names'] != '') & (~adata.obs['CAG'].isna())
+    obs = adata.obs[keep].copy()
+    # Bin/digitize the CAG_length 
+    # bin_sz = 30
+    # obs['CAG_bins'] = bin_sz*(obs['CAG_mut'].values//bin_sz) # bin the CAG length into segment of length 10
+    obs['CAG_bins'] = pd.cut(obs['CAG_mut'],[-np.inf,40,80,150,300,np.inf], # manually set the bin edges
+                            labels=['<40','40-80','80-150','150-300','>=300'] )
+
     # +++ sample cells 
     # sample only from cortex and HD samples with CAG repeate quantification
     # samples cell that are HD  with CAG measurement or that are in  control samples 
     # keep = (adata.obs['cluster_names'] != '') & (((~adata.obs['CAG'].isna()) & (adata.obs['HD'])) | ~adata.obs['HD'])
-    keep = ((adata.obs['cluster_names'] != '') & (~adata.obs['CAG'].isna()))
-    obs = adata.obs[keep]
+
     sampled = (obs.sample(frac=1, random_state=7) # frac=1 means "sample 100% of the rows", so this just shuffles all rows into a random order
-               .groupby(['parquet_fl','patient','cluster_names','spatial_module_annot'], observed = True) # groups the shuffled cells by section file, cell type and spatial module. Each group is one combination, observed = True keeps only combination that actually contain cells
+               .groupby(['patient','cluster_names','CAG_bins'], observed = True) # groups the shuffled cells by  patient x cell type x CAG bins. Each group is one combination, observed = True keeps only combination that actually contain cells
                .head(100)) # This keeps the first 100 rows of each group, a group with fewer than 100 cells keeps all its cells.
                # NOTE: sampled is a *single DataFrame, not a list of groups. it is concatenation of sampled rows of  obs
                #  it index holds the sampled cell IDs, it still has cluster_names, spatial modules_annot and parquet_fl
@@ -239,7 +270,8 @@ def prepare_tasks_SoniaMERFISH():
                                                        # NOTE: this is important because each task mixes cell type 
                                                        # as they are grouped by parquet file
             'cortical_layer': df['spatial_module_annot'].to_numpy(),
-            'patient':df['patient'].to_numpy()[0] # since they are the same kept just one string
+            'patient':df['patient'].to_numpy()[0],# since they are the same kept just one string
+            'CAG_mut':df['CAG_mut'].to_numpy()
         })
     
     return tasks, ibest_genes
