@@ -33,10 +33,10 @@ def process_sections(task,ibest_genes_dict):
     if not os.path.exists(fl):
         print(f'Detected transcript for sample:{task["patient"]}  missing')
         return 
-    ds = pq.read_table(fl, columns=['global_x','global_y','global_z','gene','cell_id'],
+    ds = pq.read_table(fl, columns=['global_x','global_y','global_z','gene','cell_id', 'in_nuc'],
                         read_dictionary=['gene','cell_id']).to_pandas() # read gene and cell_id as categorical to save memmory
      
-    ds = ds.astype({'global_x':'float32','global_y':'float32','global_z':'float32'})
+    ds = ds.astype({'global_x':'float32','global_y':'float32','global_z':'float32','in_nuc':'int8'})
     
     # vectorized spliting of string using .str method, each method returns a series so it has to be followed 
     # with another str to apply another method
@@ -231,7 +231,8 @@ def prepare_tasks_SoniaMERFISH():
     # +++ sample cells 
     # sample only from cortex and HD samples with CAG repeate quantification
     # samples cell that are HD  with CAG measurement or that are in  control samples 
-    keep = (adata.obs['cluster_names'] != '') & (((~adata.obs['CAG'].isna()) & (adata.obs['HD'])) | ~adata.obs['HD'])
+    # keep = (adata.obs['cluster_names'] != '') & (((~adata.obs['CAG'].isna()) & (adata.obs['HD'])) | ~adata.obs['HD'])
+    keep = (adata.obs['cluster_names'] != '') & (~adata.obs['CAG'].isna())
     obs = adata.obs[keep]
     sampled = (obs.sample(frac=1, random_state=7) # frac=1 means "sample 100% of the rows", so this just shuffles all rows into a random order
                .groupby(['parquet_fl','patient','cluster_names','spatial_module_annot'], observed = True) # groups the shuffled cells by section file, cell type and spatial module. Each group is one combination, observed = True keeps only combination that actually contain cells
