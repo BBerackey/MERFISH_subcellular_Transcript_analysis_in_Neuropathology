@@ -1,5 +1,6 @@
 # run in rapid-scanpy env 
 import numpy as np
+import scipy
 import pandas as pd
 import glob
 from tqdm import tqdm 
@@ -34,6 +35,8 @@ MIN_CLUSTER = 50        # DBSCAN clusters smaller than this are noise blobs, not
 ANUCLEAR_SEEDS = False  # keep DBSCAN clusters without a segmented nucleus as competitors (False: they are usually
                         # process fragments and would block the target's growth along its own process)
 DROP_BLANK = True       # remove blank-barcode transcripts before seeding / EM
+WIN_PAD = 50.0          # window around each target cell: its bounding box +- WIN_PAD µm (x, y and z)
+TILE = 50.0             # tile size (µm) of the spatial index used to fetch the rows of each window
 SCORE_MODE = 'hellinger'    # 'geodesic' : path cost through the transcript graph (follows processes)  -> geodesic_assign
                            # 'hellinger': k-neighbourhood profile vs cell/background profiles      -> em_cytoplasm
                         # 'enrich'   : per-gene log-enrichment (cell vs background), averaged over K_S nearest transcripts
@@ -76,7 +79,7 @@ def em_cytoplasm(X, g, lab, G, bg = None, k=100, r_step=1.5, lam=0.5,lam2 = 0.1,
     if r_bg is None:
         r_bg = max_grow / 2
     n = len(X)
-    _, nb = cKDTree(X).query(X, k=k if score == 'hellinger' else k_s)   # fixed neighbourhoods (includes self), sorted
+    _, nb = cKDTree(X).query(X, k=k if score == 'hellinger' else k_s, workers=-1)   # fixed neighbourhoods (includes self), sorted
     lab = lab.copy()
     lab0 = lab.copy()  
     if score == 'hellinger':
@@ -89,7 +92,7 @@ def em_cytoplasm(X, g, lab, G, bg = None, k=100, r_step=1.5, lam=0.5,lam2 = 0.1,
         #                               # original (segmentation) labels, never updated
         # build the compostion matrix only from the background neighbors 
         iU0 = np.flatnonzero(lab0 < 0)
-        _, nbU = cKDTree(X[iU0]).query(X[iU0], k = k)
+        _, nbU = cKDTree(X[iU0]).query(X[iU0], k = k, workers=-1)
         H = sp.csr_matrix((np.ones(len(iU0) * k, np.float32),
                             (np.repeat(iU0,k), g[iU0[nbU]].ravel())),
                             shape = (n,G)
@@ -99,7 +102,7 @@ def em_cytoplasm(X, g, lab, G, bg = None, k=100, r_step=1.5, lam=0.5,lam2 = 0.1,
 
     i0 = np.flatnonzero(lab0 >= 0)
     tree0 = cKDTree(X[i0])                           # tree of ORIGINAL cell transcripts
-    d0, _ = tree0.query(X, distance_upper_bound=max_grow)
+    d0, _ = tree0.query(X, distance_upper_bound=max_grow, workers=-1)
     can_join = np.isfinite(d0)                      # within max_grow of the ORIGINAL cells
     cost_bg_dist = lam * r_bg / max_grow             # background physical cost (constant)
     
@@ -107,16 +110,28 @@ def em_cytoplasm(X, g, lab, G, bg = None, k=100, r_step=1.5, lam=0.5,lam2 = 0.1,
     U = np.flatnonzero(bg if bg is not None else lab < 0)
     cnt_b = np.bincount(g[U], minlength=G).astype(np.float32)
 
-    # neighrhood based on only unassigned transcript 
+    # nearest assigned transcript (distance + its cell) for every transcript, within the step radius.
+    # Assigned transcripts never change label, so after each pass only the newly added ones can bring a
+    # transcript closer: update from a small tree of the new transcripts instead of rebuilding the full one.
+    rad = r_far if bridge else r_step
+    iA0 = np.flatnonzero(lab >= 0)
+    dmin, jn = cKDTree(X[iA0]).query(X, distance_upper_bound=rad, workers=-1)
+    cnear = np.full(n, -1, dtype=lab.dtype)
+    f = np.isfinite(dmin); cnear[f] = lab[iA0[jn[f]]]
 
+    def add(newp, U):
+        """assign done by the caller; refresh dmin / cnear of the still-unassigned U from the new transcripts"""
+        Ur = U[lab[U] < 0]
+        dn, jn = cKDTree(X[newp]).query(X[Ur], distance_upper_bound=rad, workers=-1)
+        b = dn < dmin[Ur]
+        dmin[Ur[b]] = dn[b]; cnear[Ur[b]] = lab[newp[jn[b]]]
 
     for it in range(max_iter):
-        A = lab >= 0; iA = np.flatnonzero(A); U = np.flatnonzero(~A)
+        A = lab >= 0; U = np.flatnonzero(~A)
         C = lab.max() + 1 # number of cells within the window
         cnt = np.bincount(lab[A] * G + g[A], minlength=C * G).reshape(C, G).astype(np.float32) # count per cell
-        d, j = cKDTree(X[iA]).query(X[U], distance_upper_bound=r_far if bridge else r_step)
-        ok = np.isfinite(d) & can_join[U]
-        u, c, d = U[ok], lab[iA[j[ok]]], d[ok]               # candidates + their nearest cell
+        ok = np.isfinite(dmin[U]) & can_join[U]
+        u = U[ok]; c, d = cnear[u], dmin[u]                  # candidates + their nearest cell
 
         if score == 'enrich':
             pb = (cnt_b + 1) / (cnt_b.sum() + G)                                  # background gene frequencies
@@ -134,6 +149,7 @@ def em_cytoplasm(X, g, lab, G, bg = None, k=100, r_step=1.5, lam=0.5,lam2 = 0.1,
                 print(f'EM-converged at {it} iterations')
                 break
             lab[u[new]] = c[new]
+            add(u[new], U)
             continue
 
         P = np.sqrt(cnt / cnt.sum(1, keepdims=True).clip(1))     # cell profiles
@@ -175,6 +191,7 @@ def em_cytoplasm(X, g, lab, G, bg = None, k=100, r_step=1.5, lam=0.5,lam2 = 0.1,
             print(f'EM-converged at {it} iterations')
             break                                            # equilibrium: no new assignments
         lab[u[new]] = c[new]
+        add(u[new], U)
     # save the final optimized value 
     if False:
         np.save(rf'/mnt/xuisebnas2/Lab/Bereket_SEA_AD__SoniaHuntingtonAnalysis/analysis_result/SoniaMERFISH_outs/debugging/dot_b_{tag}.npy',dot_b, allow_pickle = True)
@@ -236,12 +253,12 @@ def dbscan_seeds(X, seg, in_nuc, tgt_seg, beta=SEED_BETA, N=SEED_MIN_SAMPLES, mi
     Xc, Xb = X[seg == tgt_seg], X[seg < 0]
     if len(Xc) <= N or len(Xb) <= N:
         return None, -1, np.nan
-    dth = np.median(cKDTree(Xc).query(Xc, N)[0][:, -1])
-    dth_bk = np.median(cKDTree(Xb).query(Xb, N)[0][:, -1])
+    dth = np.median(cKDTree(Xc).query(Xc, N, workers=-1)[0][:, -1])
+    dth_bk = np.median(cKDTree(Xb).query(Xb, N, workers=-1)[0][:, -1])
     if dth_bk <= dth:                                    # no density contrast -> DBSCAN can't find a core
         return None, -1, np.nan
     eps = dth + beta * (dth_bk - dth)
-    lab = DBSCAN(eps=eps, min_samples=N).fit(X).labels_.astype(np.int64)
+    lab = DBSCAN(eps=eps, min_samples=N, n_jobs=-1).fit(X).labels_.astype(np.int64)
 
     # split clusters that contain more than one segmented nucleus (merged touching somata)
     nuc_idx = np.flatnonzero((lab >= 0) & in_nuc & (seg >= 0))
@@ -255,7 +272,7 @@ def dbscan_seeds(X, seg, in_nuc, tgt_seg, beta=SEED_BETA, N=SEED_MIN_SAMPLES, mi
         ks = ukey[ukey // M == cl]
         members = np.flatnonzero(lab == cl)
         anc = nuc_idx[np.isin(key, ks)]                  # anchor transcripts of the nuclei in this cluster
-        _, j = cKDTree(X[anc]).query(X[members])
+        _, j = cKDTree(X[anc]).query(X[members], workers=-1)
         owner = seg[anc][j]                              # nearest nucleus = owner (Voronoi split)
         for s in ks[1:] % M:                             # first nucleus keeps the original label
             lab[members[owner == s]] = nxt; nxt += 1
@@ -292,31 +309,6 @@ def run_task(task):
      
     ds = ds.astype({'global_x':'float32','global_y':'float32','global_z':'float32','in_nuc':'int8'})
     
-    # vectorized spliting of string using .str method, each method returns a series so it has to be followed 
-    # with another str to apply another method
-    codes, uniques = pd.factorize(ds['cell_id']) # encode object as enumerated type (numerical representation) or categorical variable  
-    fov_u = pd.Series(uniques).str.split('-', n=1).str[0].str.rsplit('_',n=1).str[0].to_numpy() # n=1 splits only the first one,
-                                                                                                # and rsplit does it in reverse order
-    ds['fov'] = fov_u[codes]
-
-    # derive the FOV label for the background signal, 
-    # get the centriod of the FOV, based on labeled transcripts 
-    is_bg = (ds['cell_id'] == 'UNASSIGNED').to_numpy() # compute the mask once
-    fov_cm = (ds.loc[~is_bg,['fov','global_x','global_y']]
-                .groupby('fov', sort=False,observed=True) # sorted=False,observed=True keeps it as it is
-                .median())
-    _,ii = scipy.spatial.cKDTree(fov_cm.to_numpy()).query(
-                ds.loc[is_bg,['global_x','global_y']].to_numpy(),k=1,workers=-1)
-    fov = ds['fov'].to_numpy(copy=True) 
-    fov[is_bg] = fov_cm.index.to_numpy()[ii]
-    ds['fov'] = pd.Categorical(fov)
-    # clean up space
-    del codes, uniques, fov_u, fov, is_bg, ii; gc.collect()
-    
-    # identify the fov groups 
-    fov_rows = ds.groupby('fov', sort = False, observed = True).indices # read row postions instead of all dataframe
-    cell_fovs = ds[ds['cell_id'] != 'UNASSIGNED'].groupby('cell_id', observed=True)['fov'].unique().to_dict()
-
     # ++++ integer codes: fast per-cell lookups instead of string comparisons 
     gene_cat = ds['gene'].cat.categories
     gcode = ds['gene'].cat.codes.to_numpy()            # int16, one per transcript 
@@ -331,52 +323,48 @@ def run_task(task):
     is_blank  = (gene_cat.str.contains('blank', case=False) if DROP_BLANK
                  else np.zeros(G, bool))                                        # per gene code
 
+    # ++++ spatial tile index: rows near each target cell without FOV bookkeeping.
+    # Each target cell's window is its bounding box +- WIN_PAD µm. Only the TILE x TILE µm tiles touched by some
+    # window are indexed; rows are sorted by tile so that each tile column of a window is one contiguous slice.
+    x0, y0 = float(x.min()), float(y.min())
+    gx = ((x - x0) // TILE).astype(np.int32); gy = ((y - y0) // TILE).astype(np.int32)
+    NY = int(gy.max()) + 1
+    tile = gx * NY + gy; del gx, gy
+    tcode = cell_cat.get_indexer(task['icells'])
+    sel = np.flatnonzero(np.isin(ccode, tcode[tcode >= 0]))
+    need = np.zeros(int(tile.max()) + 1, bool); win = {}
+    for c0, p in pd.Series(sel).groupby(ccode[sel]).indices.items():
+        cr = sel[p]
+        lo = np.array([z[cr].min(), x[cr].min(), y[cr].min()]) - WIN_PAD
+        hi = np.array([z[cr].max(), x[cr].max(), y[cr].max()]) + WIN_PAD
+        tx = range(max(int((lo[1] - x0) // TILE), 0), int((hi[1] - x0) // TILE) + 1)
+        ty0, ty1 = max(int((lo[2] - y0) // TILE), 0), min(int((hi[2] - y0) // TILE), NY - 1)
+        win[c0] = (lo, hi, tx, ty0, ty1)
+        for i in tx: need[i * NY + ty0: i * NY + ty1 + 1] = True
+    idx = np.flatnonzero(need[tile])
+    order = idx[np.argsort(tile[idx], kind='stable')]; tile_s = tile[order]
+    del tile, idx, sel, need; gc.collect()
+
 
     # For each cell type compute the transcript based somatic clustering  (based on iterative EM algorithm)
     ds_result = []
     for icellSEL,e1,cortical_layer,CAG_ in tqdm(zip(task['icells'],task['celltype'],task['cortical_layer'], task['CAG_mut']), total = len(task['icells'])):
         try:
-            # get the detected transcripts within the fov associated with the cell
-            fovs = cell_fovs.get(icellSEL)
-            if fovs is None:
+            # rows of the tiles covering this cell's window (one contiguous slice per tile column)
+            w = win.get(cell_cat.get_loc(icellSEL)) if icellSEL in cell_cat else None
+            if w is None:
                 print(f'No transcript -- {e1}:{icellSEL}')
                 continue
-            # add the nearest neighboring FOVS
-            fovs = fovs.to_numpy()
-            lo_f,hi_f = fov_cm.loc[fovs].min(0).values,fov_cm.loc[fovs].max(0).values
-            keep_fov = ((fov_cm.values > lo_f - 400) & (fov_cm.values < hi_f + 400)).all(axis=-1)
-            fovs = fov_cm.index[keep_fov]
-
-            if False:
-                # once per file, after reading ds
-                T = 50.0                                               # tile size, µm
-                tx = (x // T).astype(np.int64); ty = (y // T).astype(np.int64)
-                tile = tx * 1_000_000 + ty
-                order = np.argsort(tile, kind='stable'); tile_s = tile[order]; del tile, tx, ty
-                # bounding boxes of the sampled cells only
-                tcode = cell_cat.get_indexer(task['icells'])
-                sel = np.flatnonzero(np.isin(ccode, tcode))
-                cell_rows = pd.Series(sel).groupby(ccode[sel]).indices    # code -> positions within sel
-
-                # per cell
-                c0 = cell_cat.get_loc(icellSEL)
-                cr = sel[cell_rows[c0]]
-                lo = np.array([z[cr].min(), x[cr].min(), y[cr].min()]) - 25
-                hi = np.array([z[cr].max(), x[cr].max(), y[cr].max()]) + 25
-                keys = [i * 1_000_000 + j for i in range(int(lo[1] // T), int(hi[1] // T) + 1)
-                                        for j in range(int(lo[2] // T), int(hi[2] // T) + 1)]
-                rows = np.concatenate([order[np.searchsorted(tile_s, k):np.searchsorted(tile_s, k, side='right')] for k in keys])
-           
-            rows = np.concatenate([fov_rows[f] for f in fovs.to_numpy()]) # row positions of this cell's FOVs
+            lo, hi, tx, ty0, ty1 = w
+            rows = np.sort(np.concatenate([order[np.searchsorted(tile_s, i * NY + ty0):
+                                                 np.searchsorted(tile_s, i * NY + ty1, side='right')] for i in tx]))
             icell = ccode[rows]
             genes = gcode[rows]
-            is_cell = icell == cell_cat.get_loc(icellSEL)
             is_bg = icell == BG
-            # set the background to -1 
+            # set the background to -1
             icell[is_bg] = -1
             Xall = np.column_stack([z[rows], x[rows], y[rows]])
-            # restrict to certain window around the cell. Large enough to include the process of the cell
-            lo,hi = Xall[is_cell].min(0) - 50,Xall[is_cell].max(0) + 50 # 100 um windown
+            # restrict to the window: cell bounding box +- WIN_PAD µm, large enough to include the cell's processes
             keep = ((Xall >= lo) & (Xall <= hi)).all(axis=1) & ~is_blank[genes]
             Xall = Xall[keep]
             genes = genes[keep]
