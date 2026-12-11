@@ -17,11 +17,38 @@ import time
 from functools import partial
 import pyarrow.parquet as pq
 from sklearn.cluster import DBSCAN
+from scipy.stats import multivariate_normal as mvn
 
 # Get the list of donors 
 ROOT_DATA_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD__SoniaHuntingtonAnalysis/Sonia_Huntington_MERFISH_dataset'
 SAVE_ROOT_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD__SoniaHuntingtonAnalysis/analysis_result/SoniaMERFISH_outs'
 H5AD_PATH = r'/mnt/xuisebnas2/Lab/Bereket_SEA_AD__SoniaHuntingtonAnalysis/analysis_result/SoniaMERFISH_outs/SM_matched_adata_AGG_CGG.h5ad'
+
+
+
+def em_refine(Xw, gw, init_soma, theta_bg, theta_prior, n_iter=30, r_min=3, r_max=15, alpha=50, tol=1e-4):
+    """Xw: (n,3) positions in window, gw: (n,) gene codes, init_soma: bool mask from DBSCAN."""
+    G = len(theta_bg)
+    vol = np.prod(Xw.max(0) - Xw.min(0))                     # uniform background density
+    mu, cov = Xw[init_soma].mean(0), np.cov(Xw[init_soma].T)
+    theta = (np.bincount(gw[init_soma], minlength=G) + alpha * theta_prior); theta /= theta.sum()
+    pi_s, ll_old = init_soma.mean(), -np.inf
+    for _ in range(n_iter):
+        # E-step
+        ls = np.log(pi_s) + mvn.logpdf(Xw, mu, cov) + np.log(theta[gw] + 1e-12)
+        lb = np.log(1 - pi_s) - np.log(vol) + np.log(theta_bg[gw] + 1e-12)
+        m = np.maximum(ls, lb); r = np.exp(ls - m) / (np.exp(ls - m) + np.exp(lb - m))
+        ll = (m + np.log(np.exp(ls - m) + np.exp(lb - m))).sum()
+        # M-step
+        w = r / r.sum()
+        mu = w @ Xw
+        d = Xw - mu; cov = (d * w[:, None]).T @ d
+        ev, V = np.linalg.eigh(cov); cov = V @ np.diag(np.clip(ev, r_min**2, r_max**2)) @ V.T   # keep soma size plausible
+        theta = np.bincount(gw, weights=r, minlength=G) + alpha * theta_prior; theta /= theta.sum()
+        pi_s = r.mean()
+        if ll - ll_old < tol * abs(ll): break
+        ll_old = ll
+    return r, mu, cov
 
 def process_sections(task,ibest_genes_dict):
     """
@@ -114,7 +141,8 @@ def process_sections(task,ibest_genes_dict):
             dth_bk = np.median(dd[:,-1])
 
             # DBSCAN clustering 
-            lab = DBSCAN(eps=(dth + dth_bk) / 2, min_samples=N).fit(Xall_kp).labels_
+            beta = .5
+            lab = DBSCAN(eps= dth + beta*(dth_bk - dth), min_samples=N).fit(Xall_kp).labels_
             dd, ii = scipy.spatial.KDTree(Xall_kp).query(X_cell_kp)
             bd,cts = np.unique(lab[ii], return_counts = True)
             bd,cts = bd[bd != -1],cts[bd != -1] # remove the background/noise clustering
@@ -171,14 +199,17 @@ def prepare_tasks_SoniaMERFISH():
     # For each cell-type prepare genes that are differentially enriched ++ per sample per cell type
     ibest_genes = {}
     Xs = np.asarray(adata.X)
+    mean_all = Xs.mean(0) # baseline expression
     for e1 in celltype_list:
         keep_cells = adata.obs['cluster_names'] == e1
-        lfc =  Xs[(keep_cells).values].mean(0) - Xs[(~keep_cells).values].mean(0) # compare with other cell types
-        ibest_genes[e1] = all_genes[lfc > 0.5]
+        # lfc =  Xs[(keep_cells).values].mean(0) - Xs[(~keep_cells).values].mean(0) # compare with other cell types
+        # ibest_genes[e1] = all_genes[lfc > 0.5]
         # if no selected genes, pick top 100 genes with postive lfc
-        if not len(ibest_genes[e1]):
-            ibest_genes[e1] = all_genes[(lfc > 0) & (lfc >= np.sort(lfc)[-100])]
-
+        # if not len(ibest_genes[e1]):
+        #     ibest_genes[e1] = all_genes[(lfc > 0) & (lfc >= np.sort(lfc)[-100])]
+        lfc =  Xs[(keep_cells).values].mean(0) - mean_all
+        ibest_genes[e1] = all_genes[lfc > 0] # keeping all gene expressed above baseline.
+        
     print('Identified enriched genes...')
     print('sampling cells...')
     # +++ sample cells per section per cell type per donor 
@@ -240,26 +271,41 @@ def prepare_tasks_SoniaMERFISH():
     # estimate of the value of expansion. 
     adata.obs['Expansion'] = adata.obs['CAG_mut'] >= 150
     adata.obs['Expansion'] = adata.obs['Expansion'].apply(lambda x: True if x else False)
-    # keep only cells with CAG value 
-    keep = (adata.obs['cluster_names'] != '') & (~adata.obs['CAG'].isna())
-    obs = adata.obs[keep].copy()
-    # Bin/digitize the CAG_length 
-    # bin_sz = 30
-    # obs['CAG_bins'] = bin_sz*(obs['CAG_mut'].values//bin_sz) # bin the CAG length into segment of length 10
-    obs['CAG_bins'] = pd.cut(obs['CAG_mut'],[-np.inf,40,80,150,300,np.inf], # manually set the bin edges
-                            labels=['<40','40-80','80-150','150-300','>=300'] )
+    if False:
+        # keep only cells with CAG value 
+        keep = (adata.obs['cluster_names'] != '') & (~adata.obs['CAG'].isna())
+        obs = adata.obs[keep].copy()
+        # Bin/digitize the CAG_length 
+        # bin_sz = 30
+        # obs['CAG_bins'] = bin_sz*(obs['CAG_mut'].values//bin_sz) # bin the CAG length into segment of length 10
+        obs['CAG_bins'] = pd.cut(obs['CAG_mut'],[-np.inf,40,80,150,300,np.inf], # manually set the bin edges
+                                labels=['<40','40-80','80-150','150-300','>=300'] )
 
-    # +++ sample cells 
-    # sample only from cortex and HD samples with CAG repeate quantification
-    # samples cell that are HD  with CAG measurement or that are in  control samples 
-    # keep = (adata.obs['cluster_names'] != '') & (((~adata.obs['CAG'].isna()) & (adata.obs['HD'])) | ~adata.obs['HD'])
+        # +++ sample cells 
+        # sample only from cortex and HD samples with CAG repeate quantification
+        # samples cell that are HD  with CAG measurement or that are in  control samples 
+        # keep = (adata.obs['cluster_names'] != '') & (((~adata.obs['CAG'].isna()) & (adata.obs['HD'])) | ~adata.obs['HD'])
 
-    sampled = (obs.sample(frac=1, random_state=7) # frac=1 means "sample 100% of the rows", so this just shuffles all rows into a random order
-               .groupby(['patient','cluster_names','CAG_bins'], observed = True) # groups the shuffled cells by  patient x cell type x CAG bins. Each group is one combination, observed = True keeps only combination that actually contain cells
-               .head(100)) # This keeps the first 100 rows of each group, a group with fewer than 100 cells keeps all its cells.
-               # NOTE: sampled is a *single DataFrame, not a list of groups. it is concatenation of sampled rows of  obs
-               #  it index holds the sampled cell IDs, it still has cluster_names, spatial modules_annot and parquet_fl
-    
+        sampled = (obs.sample(frac=1, random_state=7) # frac=1 means "sample 100% of the rows", so this just shuffles all rows into a random order
+                .groupby(['patient','cluster_names','CAG_bins'], observed = True) # groups the shuffled cells by  patient x cell type x CAG bins. Each group is one combination, observed = True keeps only combination that actually contain cells
+                .head(20)) # This keeps the first 100 rows of each group, a group with fewer than 100 cells keeps all its cells.
+                # NOTE: sampled is a *single DataFrame, not a list of groups. it is concatenation of sampled rows of  obs
+                #  it index holds the sampled cell IDs, it still has cluster_names, spatial modules_annot and parquet_fl
+    # test on manually selected cells.
+    manual_selected_cells = ['Conv_zscan__037_3700113-3-3-1-1',
+ 'Conv_zscan__037_3700037-3-3-1-1',
+ 'Conv_zscan__037_3700029-3-3-1-1',
+ 'Conv_zscan__037_3700038-3-3-1-1',
+ 'Conv_zscan__035_3500013-3-3-1-1',
+ 'Conv_zscan__037_3700112-3-3-1-1',
+ 'Conv_zscan__089_8900049-3-3-1-1',
+ 'Conv_zscan__089_8900102-3-3-1-1',
+ 'Conv_zscan__035_3500096-3-3-1-1',
+ 'Conv_zscan__035_3500112-3-3-1-1',
+ 'Conv_zscan__093_9300061-3-3-1-1',
+ 'Conv_zscan__089_8900048-3-3-1-1']
+    sampled = adata.obs.loc[manual_selected_cells].copy()
+
     # +++ generate one task per parquet file from it
     tasks = []
     for fl, df in sampled.groupby('parquet_fl', observed=True):
@@ -277,21 +323,23 @@ def prepare_tasks_SoniaMERFISH():
     return tasks, ibest_genes
 
 def out_path(task):
-    return f'{SAVE_ROOT_PATH}/density_based_clustering_fulldataset_celltype/{task["patient"]}_{os.path.splitext(task["sm_file"])[0]}.parquet'
+    return f'{SAVE_ROOT_PATH}/density_based_clustering_fulldataset_celltype_testing/{task["patient"]}_{os.path.splitext(task["sm_file"])[0]}.parquet'
 
 if __name__ == '__main__':
+    import pdb
+    pdb.set_trace()
     tasks,ibest_genes = prepare_tasks_SoniaMERFISH()
     tasks = [t for t in tasks if not os.path.exists(out_path(t))] # excluded tasks already completed. 
     sm_dir = ROOT_DATA_PATH + os.sep + 'Sonia_Huntington_MERFISH_SM' + os.sep 
     tasks.sort(key=lambda t: os.path.getsize(sm_dir + t['sm_file']), reverse=True) # sort so that biggest file get processed first
-    print('Running tasks...')
-    with ProcessPoolExecutor(max_workers=2, max_tasks_per_child=1) as ex:
-        futs = {ex.submit(process_sections, t, ibest_genes): t['sm_file'] for t in tasks}
-        for f in as_completed(futs):
-            try: f.result()
-            except Exception as e: print(f'TASK FAILED {futs[f]}: {e!r}', flush=True)    
-    # with mp.Pool(processes=2,maxtasksperchild=1) as pool:
-    #     pool.map(partial(process_sections, ibest_genes_dict = ibest_genes), tasks, chunksize=1)
+    process_sections(tasks[-1], ibest_genes)
+    if False:
+        print('Running tasks...')
+        with ProcessPoolExecutor(max_workers=2, max_tasks_per_child=1) as ex:
+            futs = {ex.submit(process_sections, t, ibest_genes): t['sm_file'] for t in tasks}
+            for f in as_completed(futs):
+                try: f.result()
+                except Exception as e: print(f'TASK FAILED {futs[f]}: {e!r}', flush=True)    
     print('DONE!')
 
 
