@@ -460,58 +460,59 @@ def prepare_tasks():
     adata.obs['Expansion'] = adata.obs['CAG_mut'] >= 150
     adata.obs['Expansion'] = adata.obs['Expansion'].apply(lambda x: True if x else False)
 
-    if False:
-        # keep only cells with CAG value 
-        keep = (adata.obs['cluster_names'] != '') & (~adata.obs['CAG'].isna())
-        obs = adata.obs[keep].copy()
-        # Bin/digitize the CAG_length 
-        # bin_sz = 30
-        # obs['CAG_bins'] = bin_sz*(obs['CAG_mut'].values//bin_sz) # bin the CAG length into segment of length 10
-        obs['CAG_bins'] = pd.cut(obs['CAG_mut'],[-np.inf,40,80,150,300,np.inf], # manually set the bin edges
-                                labels=['<40','40-80','80-150','150-300','>=300'] )
+    
+    # keep only cells with CAG value 
+    keep = (adata.obs['cluster_names'] != '') & (~adata.obs['CAG'].isna())
+    obs = adata.obs[keep].copy()
+    # Bin/digitize the CAG_length 
+    # bin_sz = 30
+    # obs['CAG_bins'] = bin_sz*(obs['CAG_mut'].values//bin_sz) # bin the CAG length into segment of length 10
+    obs['CAG_bins'] = pd.cut(obs['CAG_mut'],[-np.inf,40,80,150,300,np.inf], # manually set the bin edges
+                            labels=['<40','40-80','80-150','150-300','>=300'] )
 
-        # +++ sample cells 
-        sampled = (obs.sample(frac=1, random_state=7) # frac=1 means "sample 100% of the rows", so this just shuffles all rows into a random order
-                .groupby(['patient','cluster_names','CAG_bins'], observed = True) # groups the shuffled cells by  patient x cell type x CAG bins. Each group is one combination, observed = True keeps only combination that actually contain cells
-                .head(5)) # This keeps the first 100 rows of each group, a group with fewer than 100 cells keeps all its cells.
-                # NOTE: sampled is a *single DataFrame, not a list of groups. it is concatenation of sampled rows of  obs
-                #  it index holds the sampled cell IDs, it still has cluster_names, spatial modules_annot and parquet_fl
-    # test on manually selected cells.
-    manual_selected_cells = ['Conv_zscan__199_19900128-3-3-1-1',
- 'Conv_zscan__192_19200101-3-3-1-1',
- 'Conv_zscan__192_19800108-3-3-1-1',
- 'Conv_zscan__198_19900155-3-3-1-1',
- 'Conv_zscan__192_19200088-3-3-1-1', 'Conv_zscan__133_13300145-3-3-1-1', 'Conv_zscan__152_15200047-3-3-1-1',
- 'Conv_zscan__198_19900087-3-3-1-1', 'Conv_zscan__133_13300143-3-3-1-1', 'Conv_zscan__037_3700113-3-3-1-1',
- 'Conv_zscan__133_13300127-3-3-1-1',
- 'Conv_zscan__199_19900086-3-3-1-1',
- 'Conv_zscan__192_19800127-3-3-1-1','Conv_zscan__133_13300022-3-3-1-1','Conv_zscan__037_3700037-3-3-1-1',
- 'Conv_zscan__133_13300164-3-3-1-1',
- 'Conv_zscan__192_19200099-3-3-1-1',
- 'Conv_zscan__133_13300021-3-3-1-1',
- 'Conv_zscan__133_13300223-3-3-1-1',
- 'Conv_zscan__198_19900157-3-3-1-1',
- 'Conv_zscan__134_13400069-3-3-1-1',
- 'Conv_zscan__037_3700029-3-3-1-1',
- 'Conv_zscan__152_15200093-3-3-1-1',
- 'Conv_zscan__192_19200037-3-3-1-1',
- 'Conv_zscan__192_19200110-3-3-1-1',
- 'Conv_zscan__037_3700038-3-3-1-1',
- 'Conv_zscan__199_19900033-3-3-1-1',
- 'Conv_zscan__134_13400067-3-3-1-1',
- 'Conv_zscan__035_3500013-3-3-1-1',
- 'Conv_zscan__037_3700112-3-3-1-1',
- 'Conv_zscan__198_19800041-3-3-1-1',
- 'Conv_zscan__089_8900049-3-3-1-1',
- 'Conv_zscan__089_8900102-3-3-1-1',
- 'Conv_zscan__035_3500096-3-3-1-1',
- 'Conv_zscan__035_3500112-3-3-1-1',
- 'Conv_zscan__133_13300165-3-3-1-1',
- 'Conv_zscan__093_9300061-3-3-1-1',
- 'Conv_zscan__134_13400080-3-3-1-1',
- 'Conv_zscan__089_8900048-3-3-1-1',
- 'Conv_zscan__133_13300011-3-3-1-1']
-    sampled = adata.obs.loc[manual_selected_cells].copy()
+    # +++ sample cells 
+    sampled = (obs.sample(frac=1, random_state=7) # frac=1 means "sample 100% of the rows", so this just shuffles all rows into a random order
+            .groupby(['patient','cluster_names','CAG_bins'], observed = True) # groups the shuffled cells by  patient x cell type x CAG bins. Each group is one combination, observed = True keeps only combination that actually contain cells
+            .head(100)) # This keeps the first 100 rows of each group, a group with fewer than 100 cells keeps all its cells.
+            # NOTE: sampled is a *single DataFrame, not a list of groups. it is concatenation of sampled rows of  obs
+            #  it index holds the sampled cell IDs, it still has cluster_names, spatial modules_annot and parquet_fl
+    if False:
+        # test on manually selected cells.
+        manual_selected_cells = ['Conv_zscan__199_19900128-3-3-1-1',
+    'Conv_zscan__192_19200101-3-3-1-1',
+    'Conv_zscan__192_19800108-3-3-1-1',
+    'Conv_zscan__198_19900155-3-3-1-1',
+    'Conv_zscan__192_19200088-3-3-1-1', 'Conv_zscan__133_13300145-3-3-1-1', 'Conv_zscan__152_15200047-3-3-1-1',
+    'Conv_zscan__198_19900087-3-3-1-1', 'Conv_zscan__133_13300143-3-3-1-1', 'Conv_zscan__037_3700113-3-3-1-1',
+    'Conv_zscan__133_13300127-3-3-1-1',
+    'Conv_zscan__199_19900086-3-3-1-1',
+    'Conv_zscan__192_19800127-3-3-1-1','Conv_zscan__133_13300022-3-3-1-1','Conv_zscan__037_3700037-3-3-1-1',
+    'Conv_zscan__133_13300164-3-3-1-1',
+    'Conv_zscan__192_19200099-3-3-1-1',
+    'Conv_zscan__133_13300021-3-3-1-1',
+    'Conv_zscan__133_13300223-3-3-1-1',
+    'Conv_zscan__198_19900157-3-3-1-1',
+    'Conv_zscan__134_13400069-3-3-1-1',
+    'Conv_zscan__037_3700029-3-3-1-1',
+    'Conv_zscan__152_15200093-3-3-1-1',
+    'Conv_zscan__192_19200037-3-3-1-1',
+    'Conv_zscan__192_19200110-3-3-1-1',
+    'Conv_zscan__037_3700038-3-3-1-1',
+    'Conv_zscan__199_19900033-3-3-1-1',
+    'Conv_zscan__134_13400067-3-3-1-1',
+    'Conv_zscan__035_3500013-3-3-1-1',
+    'Conv_zscan__037_3700112-3-3-1-1',
+    'Conv_zscan__198_19800041-3-3-1-1',
+    'Conv_zscan__089_8900049-3-3-1-1',
+    'Conv_zscan__089_8900102-3-3-1-1',
+    'Conv_zscan__035_3500096-3-3-1-1',
+    'Conv_zscan__035_3500112-3-3-1-1',
+    'Conv_zscan__133_13300165-3-3-1-1',
+    'Conv_zscan__093_9300061-3-3-1-1',
+    'Conv_zscan__134_13400080-3-3-1-1',
+    'Conv_zscan__089_8900048-3-3-1-1',
+    'Conv_zscan__133_13300011-3-3-1-1']
+        sampled = adata.obs.loc[manual_selected_cells].copy()
     # get transcripts corresponding to the parquert fle and the 
     # +++ generate one task per parquet file from it
     tasks = []
@@ -532,18 +533,14 @@ def out_path(task):
     return f'{SAVE_ROOT_PATH}/density_based_clustering_fulldataset_celltype_DBSCAN_EM_{SCORE_MODE}/{task["patient"]}_{os.path.splitext(task["sm_file"])[0]}.parquet'
 
 if __name__ == '__main__':
-    import pdb
-    pdb.set_trace()
     tasks = prepare_tasks()
     tasks = [t for t in tasks if not os.path.exists(out_path(t))] # excluded tasks already completed. 
     sm_dir = ROOT_DATA_PATH + os.sep + 'Sonia_Huntington_MERFISH_SM' + os.sep 
     tasks.sort(key=lambda t: os.path.getsize(sm_dir + t['sm_file']), reverse=True) # sort so that biggest file get processed first
-    run_task(tasks[-1])
-    if False:
-        print('Running tasks...')
-        with ProcessPoolExecutor(max_workers=2, max_tasks_per_child=1) as ex:
-            futs = {ex.submit(run_task, t): t['sm_file'] for t in tasks}
-            for f in as_completed(futs):
-                try: f.result()
-                except Exception as e: print(f'TASK FAILED {futs[f]}: {e!r}', flush=True)    
+    print('Running tasks...')
+    with ProcessPoolExecutor(max_workers=2, max_tasks_per_child=1) as ex:
+        futs = {ex.submit(run_task, t): t['sm_file'] for t in tasks}
+        for f in as_completed(futs):
+            try: f.result()
+            except Exception as e: print(f'TASK FAILED {futs[f]}: {e!r}', flush=True)    
     print('DONE!')
